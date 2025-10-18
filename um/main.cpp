@@ -11,11 +11,15 @@ auto main() -> void
 		cout << "\n driver communications not initialized.\n";
 	}
 
-	t1drv::ProcessIdentifier = t1drv::FindProcessID("explorer.exe");
+    // Attach to Rust client process
+    t1drv::ProcessIdentifier = t1drv::FindProcessID("rustclient.exe");
 	
-	virtualaddy = t1drv::GetBaseAddress();
+    virtualaddy = t1drv::GetBaseAddress();
+    cout << "RustClient BaseAddress -> " << std::hex << virtualaddy << "\n";
 
-	cout << "Process BaseAddress -> " << virtualaddy << "\n";
+    // Query GameAssembly.dll base
+    auto gameassembly = t1drv::GetModuleBase(L"GameAssembly.dll");
+    cout << "GameAssembly.dll Base -> " << std::hex << gameassembly << "\n";
 
 	/*
 	*
