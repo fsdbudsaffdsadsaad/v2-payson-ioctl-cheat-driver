@@ -23,9 +23,11 @@ typedef enum _SystemInformationClass {
 extern "C" NTSTATUS NTAPI IoCreateDriver(PUNICODE_STRING DriverName, PDRIVER_INITIALIZE InitializationFunction);
 extern "C" PVOID NTAPI PsGetProcessSectionBaseAddress(PEPROCESS Process);
 extern "C" NTSTATUS NTAPI ZwQuerySystemInformation(SystemInformationClass systemInformationClass, PVOID systemInformation, ULONG systemInformationLength, PULONG returnLength);
+extern "C" PPEB NTAPI PsGetProcessPeb(PEPROCESS Process);
 
-#define PaysonRead CTL_CODE(FILE_DEVICE_UNKNOWN, 0x1363, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
-#define PaysonBase CTL_CODE(FILE_DEVICE_UNKNOWN, 0x1369, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
+#define PaysonRead   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x1363, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
+#define PaysonBase   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x1369, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
+#define PaysonModule CTL_CODE(FILE_DEVICE_UNKNOWN, 0x1370, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
 #define PaysonSecurity 0x85F8AC8
 
 #define Win1803 17134
@@ -54,10 +56,73 @@ typedef struct _BaseAddressRequest {
     ULONGLONG* Address;
 } BaseAddressRequest, * PBaseAddressRequest;
 
+// Minimal PEB structures needed to walk the loader list
+typedef struct _PEB_LDR_DATA {
+    ULONG Length;
+    BOOLEAN Initialized;
+    PVOID SsHandle;
+    LIST_ENTRY InLoadOrderModuleList;
+    LIST_ENTRY InMemoryOrderModuleList;
+    LIST_ENTRY InInitializationOrderModuleList;
+} PEB_LDR_DATA, *PPEB_LDR_DATA;
+
+typedef struct _LDR_DATA_TABLE_ENTRY {
+    LIST_ENTRY InLoadOrderLinks;
+    LIST_ENTRY InMemoryOrderLinks;
+    LIST_ENTRY InInitializationOrderLinks;
+    PVOID DllBase;
+    PVOID EntryPoint;
+    ULONG SizeOfImage;
+    UNICODE_STRING FullDllName;
+    UNICODE_STRING BaseDllName;
+} LDR_DATA_TABLE_ENTRY, *PLDR_DATA_TABLE_ENTRY;
+
+typedef struct _PEB_MIN {
+    BYTE Reserved1[2];
+    BYTE BeingDebugged;
+    BYTE Reserved2[1];
+    PVOID Reserved3[2];
+    PPEB_LDR_DATA Ldr;
+} PEB_MIN, *PPEB_MIN;
+
+typedef struct _ModuleBaseRequest {
+    INT32 Security;
+    INT32 ProcessId;
+    WCHAR ModuleName[260];
+    ULONGLONG* Address; // user-mode pointer to receive base
+} ModuleBaseRequest, *PModuleBaseRequest;
+
 NTSTATUS ReadPhysicalMemory(PVOID TargetAddress, PVOID Buffer, SIZE_T Size, SIZE_T* BytesRead) {
     MM_COPY_ADDRESS CopyAddress = { 0 };
     CopyAddress.PhysicalAddress.QuadPart = (LONGLONG)TargetAddress;
     return MmCopyMemory(Buffer, CopyAddress, Size, MM_COPY_MEMORY_PHYSICAL, BytesRead);
+}
+
+NTSTATUS WritePhysicalMemory(PVOID TargetAddress, PVOID Buffer, SIZE_T Size, SIZE_T* BytesWritten) {
+    if (!TargetAddress || !Buffer || Size == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    ULONGLONG phys = (ULONGLONG)TargetAddress;
+    ULONGLONG pageBase = phys & ~0xFFFULL;
+    SIZE_T pageOffset = (SIZE_T)(phys & 0xFFFULL);
+    SIZE_T toCopy = min(Size, (SIZE_T)(PAGE_SIZE - pageOffset));
+
+    PHYSICAL_ADDRESS pa{};
+    pa.QuadPart = (LONGLONG)pageBase;
+
+    PVOID mapped = MmMapIoSpace(pa, PAGE_SIZE, MmNonCached);
+    if (!mapped)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    __try {
+        RtlCopyMemory((PUCHAR)mapped + pageOffset, Buffer, toCopy);
+        if (BytesWritten) *BytesWritten = toCopy;
+    }
+    __finally {
+        MmUnmapIoSpace(mapped, PAGE_SIZE);
+    }
+
+    return STATUS_SUCCESS;
 }
 
 INT32 GetWindowsVersion() {
@@ -185,11 +250,15 @@ NTSTATUS HandleReadRequest(PReadWriteRequest Request) {
         return STATUS_UNSUCCESSFUL;
 
     ULONG64 FinalSize = FindMin(PAGE_SIZE - (PhysicalAddress & 0xFFF), TotalSize);
-    SIZE_T BytesRead = NULL;
-
-    ReadPhysicalMemory(PVOID(PhysicalAddress), (PVOID)((ULONG64)Request->Buffer + Offset), FinalSize, &BytesRead);
-
-    return STATUS_SUCCESS;
+    if (!Request->Write) {
+        SIZE_T BytesRead = 0;
+        ReadPhysicalMemory(PVOID(PhysicalAddress), (PVOID)((ULONG64)Request->Buffer + Offset), FinalSize, &BytesRead);
+        return BytesRead ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    } else {
+        SIZE_T BytesWritten = 0;
+        WritePhysicalMemory(PVOID(PhysicalAddress), (PVOID)((ULONG64)Request->Buffer + Offset), FinalSize, &BytesWritten);
+        return BytesWritten ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
 }
 
 NTSTATUS HandleBaseAddressRequest(PBaseAddressRequest Request) {
@@ -209,6 +278,52 @@ NTSTATUS HandleBaseAddressRequest(PBaseAddressRequest Request) {
         return STATUS_UNSUCCESSFUL;
 
     RtlCopyMemory(Request->Address, &ImageBase, sizeof(ImageBase));
+    ObDereferenceObject(Process);
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS HandleModuleBaseRequest(PModuleBaseRequest Request) {
+    if (Request->Security != PaysonSecurity)
+        return STATUS_UNSUCCESSFUL;
+
+    if (!Request->ProcessId)
+        return STATUS_UNSUCCESSFUL;
+
+    PEPROCESS Process = NULL;
+    NTSTATUS status = PsLookupProcessByProcessId((HANDLE)Request->ProcessId, &Process);
+    if (!NT_SUCCESS(status) || !Process)
+        return STATUS_UNSUCCESSFUL;
+
+    KAPC_STATE apc_state{};
+    KeStackAttachProcess(Process, &apc_state);
+
+    __try {
+        PPEB_MIN Peb = (PPEB_MIN)PsGetProcessPeb(Process);
+        if (Peb && Peb->Ldr) {
+            PPEB_LDR_DATA Ldr = Peb->Ldr;
+            LIST_ENTRY* Head = &Ldr->InMemoryOrderModuleList;
+            for (LIST_ENTRY* Entry = Head->Flink; Entry && Entry != Head; Entry = Entry->Flink) {
+                PLDR_DATA_TABLE_ENTRY DataEntry = CONTAINING_RECORD(Entry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+                if (!DataEntry)
+                    break;
+                UNICODE_STRING targetName{};
+                RtlInitUnicodeString(&targetName, Request->ModuleName);
+                if (RtlEqualUnicodeString(&DataEntry->BaseDllName, &targetName, TRUE)) {
+                    ULONGLONG dllBase = (ULONGLONG)DataEntry->DllBase;
+                    if (Request->Address) {
+                        RtlCopyMemory(Request->Address, &dllBase, sizeof(dllBase));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        // fall through; Address remains 0
+    }
+
+    KeUnstackDetachProcess(&apc_state);
     ObDereferenceObject(Process);
 
     return STATUS_SUCCESS;
@@ -240,6 +355,17 @@ NTSTATUS IoControlHandler(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             PBaseAddressRequest Request = (PBaseAddressRequest)(Irp->AssociatedIrp.SystemBuffer);
             Status = HandleBaseAddressRequest(Request);
             BytesReturned = sizeof(BaseAddressRequest);
+        }
+        else {
+            Status = STATUS_INFO_LENGTH_MISMATCH;
+            BytesReturned = 0;
+        }
+    }
+    else if (IoControlCode == PaysonModule) {
+        if (InputBufferLength == sizeof(ModuleBaseRequest)) {
+            PModuleBaseRequest Request = (PModuleBaseRequest)(Irp->AssociatedIrp.SystemBuffer);
+            Status = HandleModuleBaseRequest(Request);
+            BytesReturned = sizeof(ModuleBaseRequest);
         }
         else {
             Status = STATUS_INFO_LENGTH_MISMATCH;
