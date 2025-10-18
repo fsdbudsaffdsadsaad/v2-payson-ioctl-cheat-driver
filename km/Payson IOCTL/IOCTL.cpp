@@ -98,6 +98,33 @@ NTSTATUS ReadPhysicalMemory(PVOID TargetAddress, PVOID Buffer, SIZE_T Size, SIZE
     return MmCopyMemory(Buffer, CopyAddress, Size, MM_COPY_MEMORY_PHYSICAL, BytesRead);
 }
 
+NTSTATUS WritePhysicalMemory(PVOID TargetAddress, PVOID Buffer, SIZE_T Size, SIZE_T* BytesWritten) {
+    if (!TargetAddress || !Buffer || Size == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    ULONGLONG phys = (ULONGLONG)TargetAddress;
+    ULONGLONG pageBase = phys & ~0xFFFULL;
+    SIZE_T pageOffset = (SIZE_T)(phys & 0xFFFULL);
+    SIZE_T toCopy = min(Size, (SIZE_T)(PAGE_SIZE - pageOffset));
+
+    PHYSICAL_ADDRESS pa{};
+    pa.QuadPart = (LONGLONG)pageBase;
+
+    PVOID mapped = MmMapIoSpace(pa, PAGE_SIZE, MmNonCached);
+    if (!mapped)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    __try {
+        RtlCopyMemory((PUCHAR)mapped + pageOffset, Buffer, toCopy);
+        if (BytesWritten) *BytesWritten = toCopy;
+    }
+    __finally {
+        MmUnmapIoSpace(mapped, PAGE_SIZE);
+    }
+
+    return STATUS_SUCCESS;
+}
+
 INT32 GetWindowsVersion() {
     RTL_OSVERSIONINFOW VersionInfo = { 0 };
     RtlGetVersion(&VersionInfo);
@@ -223,11 +250,15 @@ NTSTATUS HandleReadRequest(PReadWriteRequest Request) {
         return STATUS_UNSUCCESSFUL;
 
     ULONG64 FinalSize = FindMin(PAGE_SIZE - (PhysicalAddress & 0xFFF), TotalSize);
-    SIZE_T BytesRead = NULL;
-
-    ReadPhysicalMemory(PVOID(PhysicalAddress), (PVOID)((ULONG64)Request->Buffer + Offset), FinalSize, &BytesRead);
-
-    return STATUS_SUCCESS;
+    if (!Request->Write) {
+        SIZE_T BytesRead = 0;
+        ReadPhysicalMemory(PVOID(PhysicalAddress), (PVOID)((ULONG64)Request->Buffer + Offset), FinalSize, &BytesRead);
+        return BytesRead ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    } else {
+        SIZE_T BytesWritten = 0;
+        WritePhysicalMemory(PVOID(PhysicalAddress), (PVOID)((ULONG64)Request->Buffer + Offset), FinalSize, &BytesWritten);
+        return BytesWritten ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
 }
 
 NTSTATUS HandleBaseAddressRequest(PBaseAddressRequest Request) {

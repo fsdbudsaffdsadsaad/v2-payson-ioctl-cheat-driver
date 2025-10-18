@@ -46,7 +46,7 @@ namespace t1drv {
 		return true;
 	}
 
-	void ReadPhysical(PVOID address, PVOID buffer, DWORD size) {
+    void ReadPhysical(PVOID address, PVOID buffer, DWORD size) {
 		_rw arguments = { 0 };
 
 		arguments.security = PaysonSecurity;
@@ -58,6 +58,19 @@ namespace t1drv {
 
 		DeviceIoControl(DriverHandle, IoRead, &arguments, sizeof(arguments), nullptr, NULL, NULL, NULL);
 	}
+
+    void WritePhysical(PVOID address, PVOID buffer, DWORD size) {
+        _rw arguments = { 0 };
+
+        arguments.security = PaysonSecurity;
+        arguments.address = (ULONGLONG)address;
+        arguments.buffer = (ULONGLONG)buffer;
+        arguments.size = size;
+        arguments.process_id = ProcessIdentifier;
+        arguments.write = TRUE;
+
+        DeviceIoControl(DriverHandle, IoRead, &arguments, sizeof(arguments), nullptr, NULL, NULL, NULL);
+    }
 
 	uintptr_t GetBaseAddress() {
 		uintptr_t image_address = { NULL };
@@ -110,6 +123,12 @@ T read(uint64_t address) {
 	T buffer{ };
 	t1drv::ReadPhysical((PVOID)address, &buffer, sizeof(T));
 	return buffer;
+}
+
+template <typename T>
+void write(uint64_t address, const T& value) {
+    T temp = value;
+    t1drv::WritePhysical((PVOID)address, &temp, sizeof(T));
 }
 
 bool IsValid(const uint64_t adress)
